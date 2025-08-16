@@ -1,21 +1,216 @@
 import * as net from "net";
 
-const server = net.createServer((socket) => {
-  socket.on("data", (data) => {
-    const rawData = data.toString();
-    const requestLine = rawData.split("\r\n")[0];
-    const url = requestLine.split(" ")[1];
+// Debug Stuff
+function prettyPrintHandlerTreeRecursive(handlerTree: HandlerTree, indent: string = ""): void {
+  if (handlerTree.handler) {
+    console.log(`${indent}Handler set`);
+  } else {
+    console.log(`${indent}No handler`);
+  }
 
-    if (url === "/") {
-      return socket.end("HTTP/1.1 200 OK\r\n\r\n")
+  if (handlerTree.pathParam) {
+    console.log(`${indent}Path param: ${handlerTree.pathParam.param}`);
+    prettyPrintHandlerTreeRecursive(handlerTree.pathParam.handlerTree, indent + "  ");
+  } else {
+    console.log(`${indent}No path param`);
+  }
+
+  for (const [key, value] of handlerTree.children) {
+    console.log(`${indent}Child: ${key}`);
+    prettyPrintHandlerTreeRecursive(value, indent + "  ");
+  }
+}
+
+class UrlPath {
+  readonly segments: string[];
+
+  constructor(path: string) {
+    if (path.startsWith("/")) {
+      // remove the first "/"
+      path = path.slice(1);
     }
 
-    socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
-  });
+    this.segments = path.split("/");
+  }
+}
 
-  socket.on("close", () => {
-    socket.end();
-  });
+class Request {
+  readonly urlPath: UrlPath;
+  readonly pathParams: Map<string, string>;
+
+  constructor(rawRequest: Buffer<ArrayBufferLike>) {
+    const rawData = rawRequest.toString();
+    const requestLine = rawData.split("\r\n")[0];
+    
+    let path = requestLine.split(" ")[1];
+    this.urlPath = new UrlPath(path);
+
+    this.pathParams = new Map();
+  }
+}
+
+type Handler = (request: Request, socket: net.Socket) => boolean;
+type HandlerTree = {
+  handler: Handler | undefined;
+  children: Map<string, HandlerTree>;
+  pathParam: { param: string, handlerTree: HandlerTree } | undefined;
+};
+
+class HandleController {
+  handlers: HandlerTree;
+
+  constructor() {
+    this.handlers = {
+      handler: undefined,
+      children: new Map(),
+      pathParam: undefined,
+    };
+  };
+
+  // build a tree-like handlers
+  addHandler(path: string, handler: (request: Request, socket: net.Socket) => boolean): HandleController {
+    const urlPath = new UrlPath(path);
+    const segments = urlPath.segments;
+
+    let current = this.handlers;
+    for (const segment of segments) {
+      if (segment === "") {
+        // Skip traversing, treat as root
+        break;
+      }
+
+      if (segment.startsWith(":")) {
+        const paramName = segment.slice(1);
+
+        if (current.pathParam && current.pathParam.param !== paramName) {
+          throw new Error(`Path parameter ${paramName} already exists`);
+        }
+
+        if (!current.pathParam) {
+          current.pathParam = { 
+            param: paramName, 
+            handlerTree: {
+              handler: undefined,
+              children: new Map(),
+              pathParam: undefined,
+            }
+          };
+        }
+
+        current = current.pathParam.handlerTree;
+        continue;
+      }
+      
+      if (!current.children.has(segment)) {
+        current.children.set(segment, {
+          handler: undefined,
+          children: new Map(),
+          pathParam: undefined,
+        });
+
+        current = current.children.get(segment)!;
+      }
+    }
+
+    current.handler = handler;
+    return this;
+  }
+
+  handle(request: Request, socket: net.Socket): boolean {
+    let current = this.handlers;
+
+    for (const segment of request.urlPath.segments) {
+      if (segment === "") {
+        // Skip the root segment
+        break;
+      }
+
+      if (!current.children.has(segment)) {
+        if (!current.pathParam) {
+          return false;
+        }
+
+        request.pathParams.set(current.pathParam.param, segment);
+        current = current.pathParam.handlerTree;
+        continue;
+      }
+
+      current = current.children.get(segment)!;
+    }
+
+    const handler = current.handler;
+    if (!handler) {
+      return false;
+    }
+
+    return handler(request, socket);
+  }
+}
+
+class Server {
+  readonly port: number;
+  readonly host: string;
+  readonly handleController: HandleController;
+  readonly server: net.Server;
+
+  constructor(port: number, host: string) {
+    this.port = port;
+    this.host = host;
+
+    this.handleController = new HandleController();
+
+    this.server = net.createServer((socket) => {
+      socket.on("data", (data) => {
+        const request = new Request(data);
+
+        if (!this.handleController.handle(request, socket)) {
+          if (!socket.closed) {
+            socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+          }
+          return;
+        }
+
+        if (!socket.closed) {
+          socket.end("HTTP/1.1 200 OK\r\n\r\n");
+        }
+      });
+
+      socket.on("error", () => {
+        if (!socket.closed) {
+          socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+        }
+      });
+
+      socket.on("close", () => {
+        socket.end();
+      });
+    });
+  }
+
+  start(): Server {
+    this.server.listen(this.port, this.host);
+    return this;
+  }
+}
+
+const server = new Server(4221, "localhost");
+
+server.handleController.addHandler("/", (request, socket) => {
+  socket.end("HTTP/1.1 200 OK\r\n\r\n");
+  return true;
 });
 
-server.listen(4221, "localhost");
+server.handleController.addHandler("/echo/:msg", (request, socket) => {
+  const msg = request.pathParams.get("msg");
+  if (!msg) {
+    socket.end("HTTP/1.1 200 OK\r\n\r\n");
+    return true;
+  }
+
+  socket.end(`HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${msg.length}\r\n\r\n${msg}`);
+  return true;
+});
+
+prettyPrintHandlerTreeRecursive(server.handleController.handlers);
+
+server.start();
