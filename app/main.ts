@@ -3,23 +3,19 @@ import * as fs from "fs";
 import * as path from "path";
 
 // Debug Stuff
-function prettyPrintHandlerTreeRecursive(handlerTree: HandlerTree, indent: string = ""): void {
-  if (handlerTree.handler) {
-    console.log(`${indent}Handler set`);
-  } else {
-    console.log(`${indent}No handler`);
+function prettyPrintRouterRecursive(router: Router, indent: string = ""): void {
+  for (const [key, value] of router.segmentHandler) {
+    console.log(`${indent}Segment handler: ${key} is set`);
   }
 
-  if (handlerTree.pathParam) {
-    console.log(`${indent}Path param: ${handlerTree.pathParam.param}`);
-    prettyPrintHandlerTreeRecursive(handlerTree.pathParam.handlerTree, indent + "  ");
-  } else {
-    console.log(`${indent}No path param`);
+  if (router.pathParam) {
+    console.log(`${indent}Path param: ${router.pathParam.param}`);
+    prettyPrintRouterRecursive(router.pathParam.router, indent + "  ");
   }
 
-  for (const [key, value] of handlerTree.children) {
+  for (const [key, value] of router.children) {
     console.log(`${indent}Child: ${key}`);
-    prettyPrintHandlerTreeRecursive(value, indent + "  ");
+    prettyPrintRouterRecursive(value, indent + "  ");
   }
 }
 
@@ -36,23 +32,34 @@ class UrlPath {
   }
 }
 
+type METHOD = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS' | 'CONNECT' | 'TRACE';
+
 class Request {
+  readonly method: METHOD;
   readonly urlPath: UrlPath;
+  readonly version: string;
   readonly pathParams: Map<string, string>;
   readonly headers: Map<string, string>;
+  readonly body?: Buffer;
 
-  constructor(rawRequest: Buffer<ArrayBufferLike>) {
-    const rawData = rawRequest.toString();
-    const lines = rawData.split("\r\n");
+  constructor(rawRequest: Buffer) {
+    const bodySeparatorIndex = rawRequest.indexOf("\r\n\r\n");
+
+    const headBuffer = bodySeparatorIndex !== -1 ? rawRequest.subarray(0, bodySeparatorIndex) : rawRequest;
+    const head = headBuffer.toString('utf-8');
     
-    const requestLine = lines.shift() || "";
-    const path = (requestLine.split(" ")[1]) || "/";
-    this.urlPath = new UrlPath(path);
+    const headLines = head.split("\r\n");
+    const requestLine = headLines.shift() || "";
+    const [method, path, version] = requestLine.split(" ", 3);
+
+    this.method = (method || "GET") as METHOD;
+    this.urlPath = new UrlPath(path || "/");
+    this.version = version || "HTTP/1.1";
 
     this.pathParams = new Map();
 
     this.headers = new Map();
-    for (const line of lines) {
+    for (const line of headLines) {
       if (line === "") {
         break;
       }
@@ -62,33 +69,37 @@ class Request {
         this.headers.set(key.toLowerCase(), value);
       }
     }
+
+    const bodyBuffer = bodySeparatorIndex !== -1 ? rawRequest.subarray(bodySeparatorIndex + 4) : undefined;
+    this.body = bodyBuffer;
+
+    const contentLength = this.headers.get("content-length");
+    if (contentLength) {
+      const contentLengthNumber = parseInt(contentLength);
+      if (!isNaN(contentLengthNumber)) {
+        this.body = this.body?.subarray(0, contentLengthNumber);
+      }
+    }
   }
 }
 
 type Handler = (request: Request, socket: net.Socket) => Promise<boolean> | boolean;
-type HandlerTree = {
-  handler: Handler | undefined;
-  children: Map<string, HandlerTree>;
-  pathParam: { param: string, handlerTree: HandlerTree } | undefined;
-};
 
-class HandleController {
-  handlers: HandlerTree;
+class Router {
+  segmentHandler: Map<METHOD, Handler>;
+  children: Map<string, Router>;
+  pathParam: { param: string, router: Router } | undefined;
 
   constructor() {
-    this.handlers = {
-      handler: undefined,
-      children: new Map(),
-      pathParam: undefined,
-    };
+    this.segmentHandler = new Map();
+    this.children = new Map();
+    this.pathParam = undefined;
   };
 
-  // build a tree-like handlers
-  addHandler(path: string, handler: Handler): HandleController {
-    const urlPath = new UrlPath(path);
-    const segments = urlPath.segments;
+  addHandler(method: METHOD, path: string, handler: Handler): Router {
+    const segments = new UrlPath(path).segments;
 
-    let current = this.handlers;
+    let current: Router = this;
     for (const segment of segments) {
       if (segment === "") {
         // Skip traversing, treat as root
@@ -105,35 +116,26 @@ class HandleController {
         if (!current.pathParam) {
           current.pathParam = { 
             param: paramName, 
-            handlerTree: {
-              handler: undefined,
-              children: new Map(),
-              pathParam: undefined,
-            }
+            router: new Router()
           };
         }
-
-        current = current.pathParam.handlerTree;
+        current = current.pathParam.router;
         continue;
       }
       
       if (!current.children.has(segment)) {
-        current.children.set(segment, {
-          handler: undefined,
-          children: new Map(),
-          pathParam: undefined,
-        });
-
-        current = current.children.get(segment)!;
+        current.children.set(segment, new Router());
       }
+      current = current.children.get(segment)!;
     }
 
-    current.handler = handler;
+    current.segmentHandler.set(method, handler);
     return this;
   }
 
   async handle(request: Request, socket: net.Socket): Promise<boolean> {
-    let current = this.handlers;
+    const method = request.method;
+    let current: Router = this;
 
     for (const segment of request.urlPath.segments) {
       if (segment === "") {
@@ -147,26 +149,25 @@ class HandleController {
         }
 
         request.pathParams.set(current.pathParam.param, segment);
-        current = current.pathParam.handlerTree;
+        current = current.pathParam.router;
         continue;
       }
 
       current = current.children.get(segment)!;
     }
 
-    const handler = current.handler;
+    const handler = current.segmentHandler.get(method);
     if (!handler) {
       return false;
     }
-
     return handler(request, socket);
   }
-}
+};
 
 class Server {
   readonly port: number;
   readonly host: string;
-  readonly handleController: HandleController;
+  readonly router: Router;
   readonly server: net.Server;
   readonly publicDir?: string;
 
@@ -174,13 +175,13 @@ class Server {
     this.port = port;
     this.host = host;
 
-    this.handleController = new HandleController();
+    this.router = new Router();
 
     this.server = net.createServer((socket) => {
       socket.on("data", async (data) => {
         const request = new Request(data);
 
-        if (!await this.handleController.handle(request, socket)) {
+        if (!await this.router.handle(request, socket)) {
           if (!socket.closed) {
             socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
           }
@@ -221,12 +222,12 @@ if (dirIndex !== -1 && args[dirIndex + 1]) {
 
 const server = new Server(4221, "localhost", directory);
 
-server.handleController.addHandler("/", (request, socket) => {
+server.router.addHandler("GET", "/", (request, socket) => {
   socket.end("HTTP/1.1 200 OK\r\n\r\n");
   return true;
 });
 
-server.handleController.addHandler("/echo/:msg", (request, socket) => {
+server.router.addHandler("GET", "/echo/:msg", (request, socket) => {
   const msg = request.pathParams.get("msg");
   if (!msg) {
     socket.end("HTTP/1.1 200 OK\r\n\r\n");
@@ -237,13 +238,13 @@ server.handleController.addHandler("/echo/:msg", (request, socket) => {
   return true;
 });
 
-server.handleController.addHandler("/user-agent", (request, socket) => {
+server.router.addHandler("GET", "/user-agent", (request, socket) => {
   const userAgent = request.headers.get("user-agent") || "";
   socket.end(`HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${userAgent.length}\r\n\r\n${userAgent}`);
   return true;
 });
 
-server.handleController.addHandler("/files/:filename", async (request, socket) => {
+server.router.addHandler("GET", "/files/:filename", async (request, socket) => {
   if (!server.publicDir) {
     socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
     return true;
@@ -266,6 +267,41 @@ server.handleController.addHandler("/files/:filename", async (request, socket) =
   return true;
 });
 
-prettyPrintHandlerTreeRecursive(server.handleController.handlers);
+server.router.addHandler("POST", "/files/:filename", async (request, socket) => {
+  if (!server.publicDir) {
+    socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+    return true;
+  }
+
+  const contentType = request.headers.get("content-type");
+  if (!contentType) {
+    socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+    return true;
+  }
+
+  const contentLength = request.headers.get("content-length");
+  if (!contentLength) {
+    socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+    return true;
+  }
+
+  const filename = request.pathParams.get("filename");
+  if (!filename) {
+    socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+    return true;
+  }
+  const filePath = path.join(server.publicDir, filename);
+  
+  try {
+    await fs.promises.writeFile(filePath, request.body || Buffer.from(""), { flag: "w" });
+    socket.end(`HTTP/1.1 201 Created\r\n\r\n`);
+  } catch (error) {
+    socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+  }
+  
+  return true;
+});
+
+// prettyPrintRouterRecursive(server.router);
 
 server.start();
