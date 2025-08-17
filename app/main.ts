@@ -37,29 +37,23 @@ class UrlPath {
 }
 
 class Request {
-  readonly method: string;
   readonly urlPath: UrlPath;
   readonly pathParams: Map<string, string>;
   readonly headers: Map<string, string>;
-  readonly body: string;
 
   constructor(rawRequest: Buffer<ArrayBufferLike>) {
     const rawData = rawRequest.toString();
     const lines = rawData.split("\r\n");
     
     const requestLine = lines.shift() || "";
-    const [method, path] = requestLine.split(" ");
-    this.method = method || "GET";
-    this.urlPath = new UrlPath(path || "/");
+    const path = (requestLine.split(" ")[1]) || "/";
+    this.urlPath = new UrlPath(path);
 
     this.pathParams = new Map();
 
     this.headers = new Map();
-    let bodyStartIndex = -1;
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
+    for (const line of lines) {
       if (line === "") {
-        bodyStartIndex = i + 1;
         break;
       }
 
@@ -68,8 +62,6 @@ class Request {
         this.headers.set(key.toLowerCase(), value);
       }
     }
-
-    this.body = bodyStartIndex !== -1 ? lines.slice(bodyStartIndex).join("\r\n") : "";
   }
 }
 
