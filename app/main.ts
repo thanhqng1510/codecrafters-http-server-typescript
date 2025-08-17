@@ -260,9 +260,15 @@ class Server {
         const request = new Request(data);
         const response = new Response(200, "OK", socket);
 
-        const requestCompressionMethod = request.headers.get("accept-encoding") as CompressionMethod | undefined;
-        if (requestCompressionMethod && this.enabledCompressionMethods.has(requestCompressionMethod)) {
-          response.setCompressionMethod(requestCompressionMethod);
+        const requestCompressionMethod = request.headers.get("accept-encoding")?.split(",").forEach(element => {
+          element.trim();
+        }) as CompressionMethod[] | undefined;
+
+        for (const method of this.enabledCompressionMethods) {
+          if (this.enabledCompressionMethods.has(method)) {
+            response.setCompressionMethod(method);
+            break;
+          }
         }
 
         if (!await this.router.handle(request, response)) {
