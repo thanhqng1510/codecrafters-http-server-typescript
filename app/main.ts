@@ -177,10 +177,10 @@ class Server {
     this.handleController = new HandleController();
 
     this.server = net.createServer((socket) => {
-      socket.on("data", (data) => {
+      socket.on("data", async (data) => {
         const request = new Request(data);
 
-        if (!this.handleController.handle(request, socket)) {
+        if (!await this.handleController.handle(request, socket)) {
           if (!socket.closed) {
             socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
           }
