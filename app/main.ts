@@ -260,10 +260,11 @@ class Server {
         const request = new Request(data);
         const response = new Response(200, "OK", socket);
 
-        const requestCompressionMethod = request.headers.get("accept-encoding")?.split(",").forEach(element => {
-          element.trim();
-        }) as CompressionMethod[] | undefined;
-
+        const requestCompressionMethod = request.headers
+          .get("accept-encoding")
+          ?.split(",")
+          .map(method => method.trim()) as CompressionMethod[] | undefined;
+        
         for (const method of requestCompressionMethod || []) {
           if (this.enabledCompressionMethods.has(method)) {
             response.setCompressionMethod(method);
