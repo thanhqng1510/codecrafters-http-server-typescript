@@ -37,15 +37,29 @@ class UrlPath {
 class Request {
   readonly urlPath: UrlPath;
   readonly pathParams: Map<string, string>;
+  readonly headers: Map<string, string>;
 
   constructor(rawRequest: Buffer<ArrayBufferLike>) {
     const rawData = rawRequest.toString();
-    const requestLine = rawData.split("\r\n")[0];
+    const lines = rawData.split("\r\n");
     
-    let path = requestLine.split(" ")[1];
+    const requestLine = lines.shift() || "";
+    const path = (requestLine.split(" ")[1]) || "/";
     this.urlPath = new UrlPath(path);
 
     this.pathParams = new Map();
+
+    this.headers = new Map();
+    for (const line of lines) {
+      if (line === "") {
+        break;
+      }
+
+      const [key, value] = line.split(": ", 2);
+      if (key && value) {
+        this.headers.set(key.toLowerCase(), value);
+      }
+    }
   }
 }
 
@@ -211,6 +225,12 @@ server.handleController.addHandler("/echo/:msg", (request, socket) => {
   return true;
 });
 
-prettyPrintHandlerTreeRecursive(server.handleController.handlers);
+server.handleController.addHandler("/user-agent", (request, socket) => {
+  const userAgent = request.headers.get("user-agent") || "";
+  socket.end(`HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${userAgent.length}\r\n\r\n${userAgent}`);
+  return true;
+});
+
+// prettyPrintHandlerTreeRecursive(server.handleController.handlers);
 
 server.start();
