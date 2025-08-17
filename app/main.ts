@@ -266,6 +266,6 @@ server.handleController.addHandler("/files/:filename", async (request, socket) =
   return true;
 });
 
-// prettyPrintHandlerTreeRecursive(server.handleController.handlers);
+prettyPrintHandlerTreeRecursive(server.handleController.handlers);
 
 server.start();
