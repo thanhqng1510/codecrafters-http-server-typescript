@@ -65,7 +65,7 @@ class Request {
   }
 }
 
-type Handler = (request: Request, socket: net.Socket) => boolean;
+type Handler = (request: Request, socket: net.Socket) => Promise<boolean> | boolean;
 type HandlerTree = {
   handler: Handler | undefined;
   children: Map<string, HandlerTree>;
@@ -84,7 +84,7 @@ class HandleController {
   };
 
   // build a tree-like handlers
-  addHandler(path: string, handler: (request: Request, socket: net.Socket) => boolean): HandleController {
+  addHandler(path: string, handler: Handler): HandleController {
     const urlPath = new UrlPath(path);
     const segments = urlPath.segments;
 
@@ -132,7 +132,7 @@ class HandleController {
     return this;
   }
 
-  handle(request: Request, socket: net.Socket): boolean {
+  async handle(request: Request, socket: net.Socket): Promise<boolean> {
     let current = this.handlers;
 
     for (const segment of request.urlPath.segments) {
@@ -243,7 +243,7 @@ server.handleController.addHandler("/user-agent", (request, socket) => {
   return true;
 });
 
-server.handleController.addHandler("/files/:filename", (request, socket) => {
+server.handleController.addHandler("/files/:filename", async (request, socket) => {
   if (!server.publicDir) {
     socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
     return true;
@@ -256,10 +256,10 @@ server.handleController.addHandler("/files/:filename", (request, socket) => {
   }
 
   const filePath = path.join(server.publicDir, filename);
-  if (fs.existsSync(filePath)) {
-    const fileContents = fs.readFileSync(filePath);
+  try {
+    const fileContents = await fs.promises.readFile(filePath);
     socket.end(`HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${fileContents.length}\r\n\r\n${fileContents.toString()}`);
-  } else {
+  } catch (error) {
     socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
   }
   
