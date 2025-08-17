@@ -264,7 +264,7 @@ class Server {
           element.trim();
         }) as CompressionMethod[] | undefined;
 
-        for (const method of this.enabledCompressionMethods) {
+        for (const method of requestCompressionMethod || []) {
           if (this.enabledCompressionMethods.has(method)) {
             response.setCompressionMethod(method);
             break;
