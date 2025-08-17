@@ -1,4 +1,6 @@
 import * as net from "net";
+import * as fs from "fs";
+import * as path from "path";
 
 // Debug Stuff
 function prettyPrintHandlerTreeRecursive(handlerTree: HandlerTree, indent: string = ""): void {
@@ -35,23 +37,29 @@ class UrlPath {
 }
 
 class Request {
+  readonly method: string;
   readonly urlPath: UrlPath;
   readonly pathParams: Map<string, string>;
   readonly headers: Map<string, string>;
+  readonly body: string;
 
   constructor(rawRequest: Buffer<ArrayBufferLike>) {
     const rawData = rawRequest.toString();
     const lines = rawData.split("\r\n");
     
     const requestLine = lines.shift() || "";
-    const path = (requestLine.split(" ")[1]) || "/";
-    this.urlPath = new UrlPath(path);
+    const [method, path] = requestLine.split(" ");
+    this.method = method || "GET";
+    this.urlPath = new UrlPath(path || "/");
 
     this.pathParams = new Map();
 
     this.headers = new Map();
-    for (const line of lines) {
+    let bodyStartIndex = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       if (line === "") {
+        bodyStartIndex = i + 1;
         break;
       }
 
@@ -60,6 +68,8 @@ class Request {
         this.headers.set(key.toLowerCase(), value);
       }
     }
+
+    this.body = bodyStartIndex !== -1 ? lines.slice(bodyStartIndex).join("\r\n") : "";
   }
 }
 
@@ -166,8 +176,9 @@ class Server {
   readonly host: string;
   readonly handleController: HandleController;
   readonly server: net.Server;
+  readonly publicDir?: string;
 
-  constructor(port: number, host: string) {
+  constructor(port: number, host: string, publicDir?: string) {
     this.port = port;
     this.host = host;
 
@@ -199,6 +210,8 @@ class Server {
         socket.end();
       });
     });
+
+    this.publicDir = publicDir;
   }
 
   start(): Server {
@@ -207,7 +220,14 @@ class Server {
   }
 }
 
-const server = new Server(4221, "localhost");
+const args = process.argv.slice(2);
+const dirIndex = args.indexOf("--directory");
+let directory = undefined;
+if (dirIndex !== -1 && args[dirIndex + 1]) {
+  directory = args[dirIndex + 1];
+}
+
+const server = new Server(4221, "localhost", directory);
 
 server.handleController.addHandler("/", (request, socket) => {
   socket.end("HTTP/1.1 200 OK\r\n\r\n");
@@ -228,6 +248,29 @@ server.handleController.addHandler("/echo/:msg", (request, socket) => {
 server.handleController.addHandler("/user-agent", (request, socket) => {
   const userAgent = request.headers.get("user-agent") || "";
   socket.end(`HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${userAgent.length}\r\n\r\n${userAgent}`);
+  return true;
+});
+
+server.handleController.addHandler("/files/:filename", (request, socket) => {
+  if (!server.publicDir) {
+    socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+    return true;
+  }
+
+  const filename = request.pathParams.get("filename");
+  if (!filename) {
+    socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+    return true;
+  }
+
+  const filePath = path.join(server.publicDir, filename);
+  if (fs.existsSync(filePath)) {
+    const fileContents = fs.readFileSync(filePath);
+    socket.end(`HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${fileContents.length}\r\n\r\n${fileContents.toString()}`);
+  } else {
+    socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+  }
+  
   return true;
 });
 
