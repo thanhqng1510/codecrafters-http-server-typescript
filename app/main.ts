@@ -88,15 +88,16 @@ class Response {
   statusText: string;
   headers: Map<string, string>;
   body?: Buffer;
+  compressionMethod?: CompressionMethod;
 
   private socket: net.Socket;
   private sent: boolean;
 
-  constructor(socket: net.Socket, statusCode: number, statusText: string) {
-    this.socket = socket;
+  constructor(statusCode: number, statusText: string, socket: net.Socket) {
     this.statusCode = statusCode;
     this.statusText = statusText;
     this.headers = new Map();
+    this.socket = socket;
     this.sent = false;
   }
 
@@ -128,7 +129,16 @@ class Response {
     return this;
   }
 
+  setCompressionMethod(method: CompressionMethod): Response {
+    this.compressionMethod = method;
+    return this;
+  }
+
   send(): void {
+    if (this.compressionMethod) {
+      this.headers.set("Content-Encoding", this.compressionMethod);
+    }
+
     let response = `HTTP/1.1 ${this.statusCode} ${this.statusText}\r\n`;
     for (const [key, value] of this.headers) {
       response += `${key}: ${value}\r\n`;
@@ -248,7 +258,12 @@ class Server {
     this.server = net.createServer((socket) => {
       socket.on("data", async (data) => {
         const request = new Request(data);
-        const response = new Response(socket, 200, "OK");
+        const response = new Response(200, "OK", socket);
+
+        const requestCompressionMethod = request.headers.get("accept-encoding") as CompressionMethod | undefined;
+        if (requestCompressionMethod && this.enabledCompressionMethods.has(requestCompressionMethod)) {
+          response.setCompressionMethod(requestCompressionMethod);
+        }
 
         if (!await this.router.handle(request, response)) {
           if (!response.isSent()) {
