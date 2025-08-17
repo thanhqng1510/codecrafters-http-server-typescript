@@ -112,8 +112,8 @@ class Response {
     return this;
   }
 
-  setBodyTextPlain(text: string): Response {
-    this.setBody(Buffer.from(text), "text/plain");
+  setBodyTextPlain(data: Buffer): Response {
+    this.setBody(data, "text/plain");
     return this;
   }
 
@@ -135,7 +135,10 @@ class Response {
   }
 
   send(): void {
-    if (this.compressionMethod) {
+    if (this.compressionMethod && this.body) {
+      const compressedBody = Bun.gzipSync(Buffer.from(this.body));
+
+      this.setBodyTextPlain(Buffer.from(compressedBody));
       this.headers.set("Content-Encoding", this.compressionMethod);
     }
 
@@ -146,9 +149,11 @@ class Response {
     response += "\r\n";
 
     this.socket.write(response);
+
     if (this.body) {
       this.socket.write(this.body);
     }
+    
     this.socket.end();
     this.sent = true;
   }
