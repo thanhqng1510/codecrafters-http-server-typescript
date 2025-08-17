@@ -32,10 +32,10 @@ class UrlPath {
   }
 }
 
-type METHOD = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS' | 'CONNECT' | 'TRACE';
+type Http_Method = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS' | 'CONNECT' | 'TRACE';
 
 class Request {
-  readonly method: METHOD;
+  readonly method: Http_Method;
   readonly urlPath: UrlPath;
   readonly version: string;
   readonly pathParams: Map<string, string>;
@@ -52,7 +52,7 @@ class Request {
     const requestLine = headLines.shift() || "";
     const [method, path, version] = requestLine.split(" ", 3);
 
-    this.method = (method || "GET") as METHOD;
+    this.method = (method || "GET") as Http_Method;
     this.urlPath = new UrlPath(path || "/");
     this.version = version || "HTTP/1.1";
 
@@ -83,10 +83,75 @@ class Request {
   }
 }
 
-type Handler = (request: Request, socket: net.Socket) => Promise<boolean> | boolean;
+class Response {
+  statusCode: number;
+  statusText: string;
+  headers: Map<string, string>;
+  body?: Buffer;
+
+  private socket: net.Socket;
+  private sent: boolean;
+
+  constructor(socket: net.Socket, statusCode: number, statusText: string) {
+    this.socket = socket;
+    this.statusCode = statusCode;
+    this.statusText = statusText;
+    this.headers = new Map();
+    this.sent = false;
+  }
+
+  setStatus(statusCode: number, statusText: string): Response {
+    this.statusCode = statusCode;
+    this.statusText = statusText;
+    return this;
+  }
+
+  setHeader(key: string, value: string): Response {
+    this.headers.set(key.toLowerCase(), value);
+    return this;
+  }
+
+  setBodyTextPlain(text: string): Response {
+    this.setBody(Buffer.from(text), "text/plain");
+    return this;
+  }
+
+  setBodyOctetStream(data: Buffer): Response {
+    this.setBody(data, "application/octet-stream");
+    return this;
+  }
+
+  setBody(body: Buffer, contentType: string): Response {
+    this.body = body;
+    this.setHeader("Content-Length", body.length.toString());
+    this.setHeader("Content-Type", contentType);
+    return this;
+  }
+
+  send(): void {
+    let response = `HTTP/1.1 ${this.statusCode} ${this.statusText}\r\n`;
+    for (const [key, value] of this.headers) {
+      response += `${key}: ${value}\r\n`;
+    }
+    response += "\r\n";
+
+    this.socket.write(response);
+    if (this.body) {
+      this.socket.write(this.body);
+    }
+    this.socket.end();
+    this.sent = true;
+  }
+
+  isSent(): boolean {
+    return this.sent;
+  }
+}
+
+type Handler = (request: Request, response: Response) => Promise<boolean> | boolean;
 
 class Router {
-  segmentHandler: Map<METHOD, Handler>;
+  segmentHandler: Map<Http_Method, Handler>;
   children: Map<string, Router>;
   pathParam: { param: string, router: Router } | undefined;
 
@@ -96,7 +161,7 @@ class Router {
     this.pathParam = undefined;
   };
 
-  addHandler(method: METHOD, path: string, handler: Handler): Router {
+  addHandler(method: Http_Method, path: string, handler: Handler): Router {
     const segments = new UrlPath(path).segments;
 
     let current: Router = this;
@@ -133,7 +198,7 @@ class Router {
     return this;
   }
 
-  async handle(request: Request, socket: net.Socket): Promise<boolean> {
+  async handle(request: Request, response: Response): Promise<boolean> {
     const method = request.method;
     let current: Router = this;
 
@@ -160,9 +225,11 @@ class Router {
     if (!handler) {
       return false;
     }
-    return handler(request, socket);
+    return handler(request, response);
   }
 };
+
+type CompressionMethod = "gzip";
 
 class Server {
   readonly port: number;
@@ -170,6 +237,7 @@ class Server {
   readonly router: Router;
   readonly server: net.Server;
   readonly publicDir?: string;
+  readonly enabledCompressionMethods: Set<CompressionMethod>;
 
   constructor(port: number, host: string, publicDir?: string) {
     this.port = port;
@@ -180,22 +248,27 @@ class Server {
     this.server = net.createServer((socket) => {
       socket.on("data", async (data) => {
         const request = new Request(data);
+        const response = new Response(socket, 200, "OK");
 
-        if (!await this.router.handle(request, socket)) {
-          if (!socket.closed) {
-            socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+        if (!await this.router.handle(request, response)) {
+          if (!response.isSent()) {
+            response
+              .setStatus(404, "Not Found")
+              .send();
           }
           return;
         }
 
-        if (!socket.closed) {
-          socket.end("HTTP/1.1 200 OK\r\n\r\n");
+        if (!response.isSent()) {
+          response
+            .setStatus(200, "OK")
+            .send();
         }
       });
 
       socket.on("error", () => {
         if (!socket.closed) {
-          socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+          socket.end("HTTP/1.1 500 Internal Server Error\r\n\r\n");
         }
       });
 
@@ -205,6 +278,13 @@ class Server {
     });
 
     this.publicDir = publicDir;
+
+    this.enabledCompressionMethods = new Set();
+  }
+
+  enableGzipCompression(): Server {
+    this.enabledCompressionMethods.add("gzip");
+    return this;
   }
 
   start(): Server {
@@ -222,81 +302,112 @@ if (dirIndex !== -1 && args[dirIndex + 1]) {
 
 const server = new Server(4221, "localhost", directory);
 
-server.router.addHandler("GET", "/", (request, socket) => {
-  socket.end("HTTP/1.1 200 OK\r\n\r\n");
+server.router.addHandler("GET", "/", (request, response) => {
+  response
+    .setStatus(200, "OK")
+    .send();
   return true;
 });
 
-server.router.addHandler("GET", "/echo/:msg", (request, socket) => {
+server.router.addHandler("GET", "/echo/:msg", (request, response) => {
   const msg = request.pathParams.get("msg");
   if (!msg) {
-    socket.end("HTTP/1.1 200 OK\r\n\r\n");
+    response
+      .setStatus(404, "Not Found")
+      .send();
     return true;
   }
 
-  socket.end(`HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${msg.length}\r\n\r\n${msg}`);
+  response
+    .setStatus(200, "OK")
+    .setBodyTextPlain(msg)
+    .send();
   return true;
 });
 
-server.router.addHandler("GET", "/user-agent", (request, socket) => {
+server.router.addHandler("GET", "/user-agent", (request, response) => {
   const userAgent = request.headers.get("user-agent") || "";
-  socket.end(`HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${userAgent.length}\r\n\r\n${userAgent}`);
+  response
+    .setStatus(200, "OK")
+    .setBodyTextPlain(userAgent)
+    .send();
   return true;
 });
 
-server.router.addHandler("GET", "/files/:filename", async (request, socket) => {
+server.router.addHandler("GET", "/files/:filename", async (request, response) => {
   if (!server.publicDir) {
-    socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+    response
+      .setStatus(404, "Not Found")
+      .send();
     return true;
   }
 
   const filename = request.pathParams.get("filename");
   if (!filename) {
-    socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+    response
+      .setStatus(404, "Not Found")
+      .send();
     return true;
   }
 
   const filePath = path.join(server.publicDir, filename);
   try {
     const fileContents = await fs.promises.readFile(filePath);
-    socket.end(`HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${fileContents.length}\r\n\r\n${fileContents.toString()}`);
+    response
+      .setStatus(200, "OK")
+      .setBodyOctetStream(fileContents)
+      .send();
   } catch (error) {
-    socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+    response
+      .setStatus(404, "Not Found")
+      .send();
   }
   
   return true;
 });
 
-server.router.addHandler("POST", "/files/:filename", async (request, socket) => {
+server.router.addHandler("POST", "/files/:filename", async (request, response) => {
   if (!server.publicDir) {
-    socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+    response
+      .setStatus(404, "Not Found")
+      .send();
     return true;
   }
 
   const contentType = request.headers.get("content-type");
   if (!contentType) {
-    socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+    response
+      .setStatus(400, "Bad Request")
+      .send();
     return true;
   }
 
   const contentLength = request.headers.get("content-length");
   if (!contentLength) {
-    socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+    response
+      .setStatus(400, "Bad Request")
+      .send();
     return true;
   }
 
   const filename = request.pathParams.get("filename");
   if (!filename) {
-    socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+    response
+      .setStatus(404, "Not Found")
+      .send();
     return true;
   }
+
   const filePath = path.join(server.publicDir, filename);
-  
   try {
     await fs.promises.writeFile(filePath, request.body || Buffer.from(""), { flag: "w" });
-    socket.end(`HTTP/1.1 201 Created\r\n\r\n`);
+    response
+      .setStatus(201, "Created")
+      .send();
   } catch (error) {
-    socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+    response
+      .setStatus(400, "Bad Request")
+      .send();
   }
   
   return true;
@@ -304,4 +415,6 @@ server.router.addHandler("POST", "/files/:filename", async (request, socket) => 
 
 // prettyPrintRouterRecursive(server.router);
 
-server.start();
+server
+  .enableGzipCompression()
+  .start();
