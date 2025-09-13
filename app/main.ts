@@ -159,11 +159,6 @@ class Response {
     
     this.sent = true;
   }
-
-  end(): void {
-    this.setHeader("Connection", "close");
-    this.socket.end();
-  }
 }
 
 type Handler = (request: Request, response: Response) => Promise<boolean> | boolean;
@@ -268,6 +263,9 @@ class Server {
         const request = new Request(data);
         const response = new Response(200, "OK", socket);
 
+        if (request.shouldClose)
+          response.setHeader("Connection", "close");
+
         const requestCompressionMethod = request.headers
           .get("accept-encoding")
           ?.split(",")
@@ -292,7 +290,7 @@ class Server {
         }
 
         if (request.shouldClose) {
-          response.end();
+          socket.end();
         }
       });
 
