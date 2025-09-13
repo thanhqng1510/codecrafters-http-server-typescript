@@ -41,6 +41,7 @@ class Request {
   readonly pathParams: Map<string, string>;
   readonly headers: Map<string, string>;
   readonly body?: Buffer;
+  readonly shouldClose: boolean;
 
   constructor(rawRequest: Buffer) {
     const bodySeparatorIndex = rawRequest.indexOf("\r\n\r\n");
@@ -80,6 +81,8 @@ class Request {
         this.body = this.body?.subarray(0, contentLengthNumber);
       }
     }
+
+    this.shouldClose = this.headers.get("connection") === "close";
   }
 }
 
@@ -89,9 +92,9 @@ class Response {
   headers: Map<string, string>;
   body?: Buffer;
   compressionMethod?: CompressionMethod;
+  sent: boolean;
 
   private socket: net.Socket;
-  private sent: boolean;
 
   constructor(statusCode: number, statusText: string, socket: net.Socket) {
     this.statusCode = statusCode;
@@ -154,12 +157,7 @@ class Response {
       this.socket.write(this.body);
     }
     
-    this.socket.end();
     this.sent = true;
-  }
-
-  isSent(): boolean {
-    return this.sent;
   }
 }
 
@@ -277,19 +275,19 @@ class Server {
           }
         }
 
-        if (!await this.router.handle(request, response)) {
-          if (!response.isSent()) {
-            response
-              .setStatus(404, "Not Found")
-              .send();
-          }
-          return;
+        const handled = await this.router.handle(request, response);
+
+        if (!response.sent) {
+          if (!handled)
+            response.setStatus(404, "Not Found")
+          else
+            response.setStatus(200, "OK")
+
+          response.send();
         }
 
-        if (!response.isSent()) {
-          response
-            .setStatus(200, "OK")
-            .send();
+        if (request.shouldClose) {
+          socket.end();
         }
       });
 
@@ -347,7 +345,7 @@ server.router.addHandler("GET", "/echo/:msg", (request, response) => {
 
   response
     .setStatus(200, "OK")
-    .setBodyTextPlain(msg)
+    .setBodyTextPlain(Buffer.from(msg))
     .send();
   return true;
 });
@@ -356,7 +354,7 @@ server.router.addHandler("GET", "/user-agent", (request, response) => {
   const userAgent = request.headers.get("user-agent") || "";
   response
     .setStatus(200, "OK")
-    .setBodyTextPlain(userAgent)
+    .setBodyTextPlain(Buffer.from(userAgent))
     .send();
   return true;
 });
