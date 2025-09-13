@@ -159,6 +159,11 @@ class Response {
     
     this.sent = true;
   }
+
+  end(): void {
+    this.setHeader("Connection", "close");
+    this.socket.end();
+  }
 }
 
 type Handler = (request: Request, response: Response) => Promise<boolean> | boolean;
@@ -287,7 +292,7 @@ class Server {
         }
 
         if (request.shouldClose) {
-          socket.end();
+          response.end();
         }
       });
 
